@@ -20,6 +20,9 @@ use zeroclaw_api::media::{MarkerKind, MediaAttachment, RenderedMarker};
 
 const GROUP_TARGET_PREFIX: &str = "group:";
 
+/// Fork: `group_ids` entry that turns direct messages off for the instance.
+const GROUP_IDS_NO_DM: &str = "!dm";
+
 const RECENT_TARGETS_CAPACITY: usize = 1024;
 
 /// Signal's own per-attachment limit (`global.attachments.maxBytes`, 100 MiB).
@@ -81,6 +84,10 @@ pub struct SignalChannel {
     /// Seconds to wait for an operator reply to a `request_approval` prompt
     /// before treating the silence as a deny. Default 300.
     approval_timeout_secs: u64,
+    /// Send timestamp of each approval poll → the approval token it answers.
+    /// Entries outlive the approval so a late or changed vote is recognised
+    /// and dropped instead of reaching the agent as a chat message.
+    approval_polls: Arc<SyncMutex<HashMap<u64, String>>>,
     /// Opaque inbound message id → `(targetAuthor, targetTimestamp)` so
     /// outbound reactions can be addressed without embedding the Signal
     /// sender (E.164 phone number or UUID) in `ChannelMessage.id`. Bounded
@@ -182,6 +189,10 @@ pub struct PollAnswer {
     /// original poll's option list.
     #[serde(rename = "selectedTitles", default)]
     pub selected_titles: Vec<String>,
+    /// Send timestamp of the poll this vote answers (signal-cli `pollVote`).
+    /// Used to match a vote to an approval poll.
+    #[serde(rename = "targetSentTimestamp", default)]
+    pub target_sent_timestamp: Option<u64>,
 }
 
 impl SignalChannel {
@@ -208,6 +219,7 @@ impl SignalChannel {
             proxy_url: None,
             pending_approvals: Arc::new(Mutex::new(HashMap::new())),
             approval_timeout_secs: 300,
+            approval_polls: Arc::new(SyncMutex::new(HashMap::new())),
             recent_targets: Arc::new(SyncMutex::new(LruCache::new(
                 NonZeroUsize::new(RECENT_TARGETS_CAPACITY)
                     .expect("RECENT_TARGETS_CAPACITY is a non-zero constant"),
@@ -412,8 +424,66 @@ impl SignalChannel {
 
         match incoming_group {
             Some(gid) => self.group_ids.iter().any(|allowed| allowed == gid),
-            None => true,
+            // Fork: a `"!dm"` entry in `group_ids` makes the instance
+            // group-only, so several instances can share one account without
+            // all of them answering direct messages.
+            None => !self.group_ids.iter().any(|entry| entry == GROUP_IDS_NO_DM),
         }
+    }
+
+    /// Fork: translate a vote on an approval poll into the text reply the
+    /// approval gate already understands (`<token> yes|no|always`), so sender
+    /// and destination checks stay in one place.
+    ///
+    /// `None` = not an approval poll. `Some(None)` = a vote on an approval
+    /// that is no longer pending; drop it. `Some(Some(reply))` = the reply.
+    fn approval_poll_reply(&self, vote: &PollAnswer) -> Option<Option<String>> {
+        let token = {
+            let polls = self.approval_polls.lock();
+            match vote.target_sent_timestamp {
+                Some(ts) => polls.get(&ts)?.clone(),
+                None if polls.len() == 1 => polls.values().next()?.clone(),
+                None => return None,
+            }
+        };
+        if let Ok(pending) = self.pending_approvals.try_lock()
+            && !pending.contains_key(&token)
+        {
+            return Some(None);
+        }
+        let word = match vote.selected_indices.first().copied() {
+            Some(0) => crate::util::APPROVAL_REPLY_YES,
+            Some(1) => crate::util::APPROVAL_REPLY_NO,
+            Some(2) => crate::util::APPROVAL_REPLY_ALWAYS,
+            _ => return Some(None),
+        };
+        Some(Some(format!("{token} {word}")))
+    }
+
+    /// Fork: send the tap-to-answer poll that accompanies an approval prompt.
+    /// Returns the poll's send timestamp, which votes refer back to.
+    async fn send_approval_poll(
+        &self,
+        recipient: &str,
+        token: &str,
+        tool_name: &str,
+    ) -> anyhow::Result<Option<u64>> {
+        // Signal limits a poll question to 100 characters.
+        let mut question = format!("Approve {tool_name}? [{token}]");
+        if question.chars().count() > 100 {
+            question = question.chars().take(99).collect::<String>() + "…";
+        }
+        let options = vec![
+            "Approve".to_string(),
+            "Deny".to_string(),
+            "Always approve".to_string(),
+        ];
+        let params = self.build_poll_params(recipient, &question, &options, false);
+        let result = self.rpc_request("sendPollCreate", params).await?;
+        Ok(result
+            .as_ref()
+            .and_then(|r| r.get("timestamp"))
+            .and_then(serde_json::Value::as_u64))
     }
 
     /// Determine the send target: group id or the sender's number.
@@ -579,7 +649,9 @@ impl SignalChannel {
             .as_ref()
             .or(data_msg.poll_vote.as_ref())
         {
-            if !pa.selected_titles.is_empty() {
+            if let Some(approval) = self.approval_poll_reply(pa) {
+                approval.into_iter().collect()
+            } else if !pa.selected_titles.is_empty() {
                 pa.selected_titles
                     .iter()
                     .map(|t| format!("[choice]{t}"))
@@ -1552,6 +1624,19 @@ impl Channel for SignalChannel {
         if let Err(err) = self.send(&SendMessage::new(text, recipient)).await {
             guard.remove().await;
             return Err(err);
+        }
+
+        // Fork: add a poll so the operator can answer with one tap. The text
+        // prompt above stays authoritative; a failed poll only costs the tap.
+        if let Ok(Some(poll_ts)) = self
+            .send_approval_poll(recipient, &token, &request.tool_name)
+            .await
+        {
+            let mut polls = self.approval_polls.lock();
+            if polls.len() >= 256 {
+                polls.clear();
+            }
+            polls.insert(poll_ts, token.clone());
         }
 
         // Only a real token-echo reply is an operator decision; the
@@ -2834,6 +2919,7 @@ mod tests {
                 group_info: None,
                 attachments: None,
                 poll_answer: Some(PollAnswer {
+                    target_sent_timestamp: None,
                     poll_id: Some(1),
                     selected_indices,
                     selected_titles: selected_titles.iter().map(|s| s.to_string()).collect(),
@@ -2857,6 +2943,7 @@ mod tests {
                 attachments: None,
                 poll_answer: None,
                 poll_vote: Some(PollAnswer {
+                    target_sent_timestamp: None,
                     poll_id: Some(1),
                     selected_indices: option_indexes,
                     selected_titles: Vec::new(),
