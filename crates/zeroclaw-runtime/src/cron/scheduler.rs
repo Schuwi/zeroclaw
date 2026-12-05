@@ -1688,7 +1688,12 @@ async fn run_job_command_with_runtime_and_timeout(
     // override an imperative job's stored format.
     let output_format = &job.shell_output_format;
 
-    let mut command = match runtime.build_shell_command(&job.command, &config.data_dir) {
+    // Fork: run in the owning agent's workspace, the same directory the
+    // policy above validated paths against and the shell tool runs in.
+    // `config.data_dir` holds every agent's shared databases; it is what the
+    // single-agent `workspace_dir` became when per-agent workspaces were split
+    // out, and this call site was renamed along with it instead of moved.
+    let mut command = match runtime.build_shell_command(&job.command, &security.workspace_dir) {
         Ok(command) => command,
         Err(error) => return (false, format!("shell setup error: {error}")),
     };
@@ -2611,7 +2616,7 @@ mod tests {
         let security = test_security(&config);
 
         tokio::fs::write(
-            config.data_dir.join("retry-once.sh"),
+            security.workspace_dir.join("retry-once.sh"),
             "#!/bin/sh\nif [ -f retry-ok.flag ]; then\n  echo recovered\n  exit 0\nfi\ntouch retry-ok.flag\nexit 1\n",
         )
         .await
@@ -2631,6 +2636,26 @@ mod tests {
         .await;
         assert!(success);
         assert!(output.contains("recovered"));
+    }
+
+    #[tokio::test]
+    #[cfg(not(target_os = "windows"))]
+    async fn shell_job_runs_in_agent_workspace_not_data_dir() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp).await;
+        let security = test_security(&config);
+        let job = test_job("pwd");
+
+        let (success, output) = run_job_command(&config, &security, &job).await;
+        assert!(success, "{output}");
+        let workspace = security.workspace_dir.canonicalize().unwrap();
+        let data_dir = config.data_dir.canonicalize().unwrap();
+        assert_ne!(workspace, data_dir);
+        assert!(
+            output.contains(workspace.to_string_lossy().as_ref()),
+            "shell job should run in {}, got: {output}",
+            workspace.display()
+        );
     }
 
     #[tokio::test]
