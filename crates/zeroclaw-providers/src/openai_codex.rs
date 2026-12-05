@@ -488,7 +488,71 @@ pub(crate) fn build_responses_input(messages: &[ChatMessage]) -> (String, Vec<Va
         system_parts.join("\n\n")
     };
 
+    repair_function_call_pairing(&mut input);
     (instructions, input)
+}
+
+/// Fork: placeholder output for a call whose result never made it into
+/// history (turn cut off by an iteration cap, a restart or an error).
+const INTERRUPTED_TOOL_OUTPUT: &str =
+    "[tool result missing from history — the turn was interrupted before this tool finished]";
+
+/// Fork: the Responses API rejects a request whose input has a
+/// `function_call` without a matching `function_call_output` ("No tool output
+/// found for function call …") or an output without its call. Once such a
+/// pair is broken in a stored session, every later turn replays it and fails.
+/// The Anthropic adapter already backfills interrupted calls; this does the
+/// same for the Responses wire: a missing output gets a placeholder right
+/// after its call, and an output with no call becomes a plain user note.
+pub(crate) fn repair_function_call_pairing(input: &mut Vec<Value>) {
+    use std::collections::HashSet;
+    let call_id = |item: &Value| -> Option<String> {
+        item.get("call_id").and_then(Value::as_str).map(str::to_owned)
+    };
+    let calls: HashSet<String> = input
+        .iter()
+        .filter(|item| response_item_type(item) == Some("function_call"))
+        .filter_map(call_id)
+        .collect();
+    let outputs: HashSet<String> = input
+        .iter()
+        .filter(|item| response_item_type(item) == Some("function_call_output"))
+        .filter_map(call_id)
+        .collect();
+    if calls.iter().all(|id| outputs.contains(id)) && outputs.iter().all(|id| calls.contains(id)) {
+        return;
+    }
+
+    let mut repaired = Vec::with_capacity(input.len() + 1);
+    for item in input.drain(..) {
+        match response_item_type(&item) {
+            Some("function_call") => {
+                let id = call_id(&item);
+                repaired.push(item);
+                if let Some(id) = id
+                    && !outputs.contains(&id)
+                {
+                    repaired.push(serde_json::json!({
+                        "type": "function_call_output",
+                        "call_id": id,
+                        "output": INTERRUPTED_TOOL_OUTPUT,
+                    }));
+                }
+            }
+            Some("function_call_output") if call_id(&item).is_none_or(|id| !calls.contains(&id)) => {
+                let output = item
+                    .get("output")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                if !output.trim().is_empty() {
+                    repaired.push(legacy_tool_output_message(&output));
+                }
+            }
+            _ => repaired.push(item),
+        }
+    }
+    *input = repaired;
 }
 
 fn clamp_reasoning_effort(model: &str, effort: &str) -> String {
@@ -2528,6 +2592,68 @@ data: [DONE]
         assert_eq!(items[0]["encrypted_content"], "enc_reasoning");
         assert_eq!(items[1]["type"], "function_call");
         assert_eq!(items[1]["call_id"], "call_1");
+    }
+
+    #[test]
+    fn repair_backfills_call_without_output_and_demotes_output_without_call() {
+        let mut input = vec![
+            serde_json::json!({"type": "message", "role": "user", "content": []}),
+            serde_json::json!({"type": "function_call", "call_id": "a", "name": "shell", "arguments": "{}"}),
+            serde_json::json!({"type": "function_call", "call_id": "b", "name": "shell", "arguments": "{}"}),
+            serde_json::json!({"type": "function_call_output", "call_id": "b", "output": "ok"}),
+            serde_json::json!({"type": "function_call_output", "call_id": "zz", "output": "stray"}),
+        ];
+        repair_function_call_pairing(&mut input);
+        let kinds: Vec<_> = input
+            .iter()
+            .map(|i| (i["type"].as_str().unwrap_or(""), i["call_id"].as_str().unwrap_or("")))
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                ("message", ""),
+                ("function_call", "a"),
+                ("function_call_output", "a"),
+                ("function_call", "b"),
+                ("function_call_output", "b"),
+                ("message", ""),
+            ]
+        );
+        assert_eq!(input[2]["output"], INTERRUPTED_TOOL_OUTPUT);
+    }
+
+    #[test]
+    fn repair_leaves_paired_input_untouched() {
+        let original = vec![
+            serde_json::json!({"type": "function_call", "call_id": "a", "name": "shell", "arguments": "{}"}),
+            serde_json::json!({"type": "function_call_output", "call_id": "a", "output": "ok"}),
+        ];
+        let mut input = original.clone();
+        repair_function_call_pairing(&mut input);
+        assert_eq!(input, original);
+    }
+
+    #[test]
+    fn build_responses_input_backfills_trailing_interrupted_call() {
+        let messages = vec![
+            ChatMessage { role: "user".into(), content: "do it".into() },
+            ChatMessage {
+                role: "assistant".into(),
+                content: serde_json::json!({
+                    "content": "",
+                    "tool_calls": [{"id": "call_x", "name": "shell", "arguments": "{}"}]
+                })
+                .to_string(),
+            },
+            ChatMessage { role: "user".into(), content: "next".into() },
+        ];
+        let (_, input) = build_responses_input(&messages);
+        let pos = input
+            .iter()
+            .position(|i| i["type"] == "function_call")
+            .expect("call kept");
+        assert_eq!(input[pos + 1]["type"], "function_call_output");
+        assert_eq!(input[pos + 1]["call_id"], "call_x");
     }
 
     #[test]
