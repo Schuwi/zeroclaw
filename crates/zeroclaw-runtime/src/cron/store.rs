@@ -310,6 +310,49 @@ pub fn get_job(config: &Config, job_id: &str) -> Result<CronJob> {
     Ok(job)
 }
 
+/// Fork: remember the chat `job_id` was created from. The binding comes from
+/// the runtime's record of the current turn, never from tool arguments.
+pub(crate) fn set_job_conversation_binding(
+    config: &Config,
+    job_id: &str,
+    binding: &zeroclaw_api::conversation_binding::ConversationBinding,
+) -> Result<()> {
+    let json = serde_json::to_string(binding).context("Failed to encode cron job conversation")?;
+    with_initialized_connection(config, |conn| {
+        conn.execute(
+            "UPDATE cron_jobs SET conversation_binding = ?2 WHERE id = ?1",
+            params![job_id, json],
+        )
+        .context("Failed to record cron job conversation")?;
+        Ok(())
+    })
+}
+
+/// Fork: the chat `job_id` was created from, if any. An unreadable stored
+/// value is an error, not "unbound", so it is never silently dropped.
+pub(crate) fn job_conversation_binding(
+    config: &Config,
+    job_id: &str,
+) -> Result<Option<zeroclaw_api::conversation_binding::ConversationBinding>> {
+    with_initialized_connection(config, |conn| {
+        let raw = match conn.query_row(
+            "SELECT conversation_binding FROM cron_jobs WHERE id = ?1",
+            params![job_id],
+            |row| row.get::<_, Option<String>>(0),
+        ) {
+            Ok(raw) => raw,
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(error) => return Err(error).context("Failed to read cron job conversation"),
+        };
+        match raw {
+            None => Ok(None),
+            Some(json) => serde_json::from_str(&json)
+                .map(Some)
+                .context("Unreadable cron job conversation binding"),
+        }
+    })
+}
+
 /// The error a lookup for an absent job produces.
 ///
 /// Ownership refusals reuse it, so a job owned by someone else is
@@ -2443,6 +2486,11 @@ fn apply_schema_and_migrations(conn: &Connection, config: &Config) -> Result<()>
         "shell_output_format",
         "TEXT NOT NULL DEFAULT 'wrapped'",
     )?;
+    // Fork: the chat a job was created from (a serialized
+    // `ConversationBinding`), so delivered output can be recorded there.
+    // Same column name and format as upstream PR #11441. Nullable: jobs made
+    // outside a chat, and every job created before this column, have none.
+    add_column_if_missing(conn, "cron_jobs", "conversation_binding", "TEXT")?;
 
     // The separated run-outcome triple beside the derived `status` rollup.
     // Nullable: rows written before these columns existed stay NULL, which
@@ -2924,6 +2972,72 @@ mod tests {
     use chrono::Duration as ChronoDuration;
     use tempfile::TempDir;
     use zeroclaw_config::schema::Config;
+
+    fn fork_test_binding(key: &str) -> zeroclaw_api::conversation_binding::ConversationBinding {
+        zeroclaw_api::conversation_binding::ConversationBinding {
+            surface: zeroclaw_api::conversation_binding::ConversationSurface::Channel,
+            route: "signal.test".to_string(),
+            key: key.to_string(),
+        }
+    }
+
+    #[test]
+    fn fork_conversation_binding_round_trips_and_defaults_to_none() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp);
+        let job = add_agent_job(
+            &config,
+            "test-agent",
+            Some("reminder".into()),
+            Schedule::Every { every_ms: 60_000 },
+            "remind me",
+            SessionTarget::Isolated,
+            None,
+            None,
+            false,
+            None,
+            true,
+        )
+        .unwrap();
+
+        assert_eq!(job_conversation_binding(&config, &job.id).unwrap(), None);
+        assert_eq!(job_conversation_binding(&config, "no-such-job").unwrap(), None);
+
+        set_job_conversation_binding(&config, &job.id, &fork_test_binding("signal_g_u")).unwrap();
+        assert_eq!(
+            job_conversation_binding(&config, &job.id).unwrap(),
+            Some(fork_test_binding("signal_g_u"))
+        );
+    }
+
+    #[test]
+    fn fork_unreadable_conversation_binding_is_an_error() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp);
+        let job = add_agent_job(
+            &config,
+            "test-agent",
+            None,
+            Schedule::Every { every_ms: 60_000 },
+            "do work",
+            SessionTarget::Isolated,
+            None,
+            None,
+            false,
+            None,
+            true,
+        )
+        .unwrap();
+        with_initialized_connection(&config, |conn| {
+            conn.execute(
+                "UPDATE cron_jobs SET conversation_binding = '{\"surface\":\"elsewhere\"}' WHERE id = ?1",
+                params![job.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(job_conversation_binding(&config, &job.id).is_err());
+    }
 
     fn test_config(tmp: &TempDir) -> Config {
         let mut config = Config {

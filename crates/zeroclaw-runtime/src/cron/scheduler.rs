@@ -234,6 +234,12 @@ pub async fn deliver_and_classify_run_result(
         }
     };
 
+    // Fork: what reached a chat is also recorded in the conversation the job
+    // was created from, so the agent there knows what its task posted.
+    if delivery == DeliveryDisposition::Delivered {
+        echo_into_origin_conversation(config, job, &output);
+    }
+
     // Both the rollup and the merged success flag are DERIVED from the
     // triple plus the delivery policy — nothing writes them independently.
     let status = rollup_status(execution, delivery, job.delivery.best_effort).to_string();
@@ -246,6 +252,62 @@ pub async fn deliver_and_classify_run_result(
         output,
         execution,
         delivery,
+    }
+}
+
+/// Fork: the exchange recorded in a job's originating conversation after a
+/// delivery: what ran, then exactly the text that was posted.
+fn cron_echo_messages(job: &CronJob, output: &str) -> [zeroclaw_api::model_provider::ChatMessage; 2] {
+    use zeroclaw_api::model_provider::ChatMessage;
+    let name = job.name.as_deref().unwrap_or("cron-job");
+    let what = match job.job_type {
+        JobType::Agent => format!("prompt: {}", job.prompt.as_deref().unwrap_or_default()),
+        JobType::Shell => format!("shell command: {}", job.command),
+    };
+    [
+        ChatMessage::user(format!(
+            "[Scheduled task \"{name}\" (cron:{}) ran, {what}. Its output was posted to the chat as the next message.]",
+            job.id
+        )),
+        ChatMessage::assistant(output.to_string()),
+    ]
+}
+
+/// Fork: append a delivered run to the conversation the job was created
+/// from. Best-effort: a failure is logged and never fails the run. The
+/// owner only serves conversations on routes its agent serves, so this can
+/// never write into another agent's chat.
+fn echo_into_origin_conversation(config: &Config, job: &CronJob, output: &str) {
+    let warn = |reason: &str, detail: String| {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                .with_attrs(::serde_json::json!({
+                    "job_id": job.id,
+                    "agent_alias": job.agent_alias,
+                    "reason": reason,
+                    "detail": detail,
+                })),
+            "cron output not recorded in its originating conversation"
+        );
+    };
+    let binding = match crate::cron::job_conversation_binding(config, &job.id) {
+        Ok(Some(binding)) => binding,
+        Ok(None) => return,
+        Err(error) => return warn("binding unreadable", error.to_string()),
+    };
+    let Some(owner) =
+        zeroclaw_infra::conversation_owners::conversation_owner(binding.surface, &job.agent_alias)
+    else {
+        return warn("no conversation owner", binding.route.clone());
+    };
+    if let Err(error) = zeroclaw_api::conversation_binding::ConversationBindingOwner::append(
+        owner.as_ref(),
+        &binding,
+        &cron_echo_messages(job, output),
+    ) {
+        warn("append failed", error.to_string());
     }
 }
 
@@ -3825,6 +3887,112 @@ mod tests {
         let runs = cron::list_runs(&config, &job.id, 10).unwrap();
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].status, "degraded");
+    }
+
+    /// Fork: records what the cron echo appends, in place of a channel.
+    struct RecordingConversationOwner(
+        std::sync::Mutex<
+            Vec<(
+                zeroclaw_api::conversation_binding::ConversationBinding,
+                Vec<zeroclaw_api::model_provider::ChatMessage>,
+            )>,
+        >,
+    );
+
+    impl zeroclaw_api::conversation_binding::ConversationBindingOwner for RecordingConversationOwner {
+        fn load(
+            &self,
+            _binding: &zeroclaw_api::conversation_binding::ConversationBinding,
+        ) -> anyhow::Result<Vec<zeroclaw_api::model_provider::ChatMessage>> {
+            Ok(Vec::new())
+        }
+
+        fn append(
+            &self,
+            binding: &zeroclaw_api::conversation_binding::ConversationBinding,
+            messages: &[zeroclaw_api::model_provider::ChatMessage],
+        ) -> anyhow::Result<()> {
+            self.0
+                .lock()
+                .unwrap()
+                .push((binding.clone(), messages.to_vec()));
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn fork_delivered_output_is_echoed_into_the_originating_conversation() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp).await;
+        register_recording_delivery_fn();
+        let recorder = Arc::new(RecordingConversationOwner(std::sync::Mutex::new(Vec::new())));
+        let _lease = zeroclaw_infra::conversation_owners::publish_conversation_owner(
+            zeroclaw_api::conversation_binding::ConversationSurface::Channel,
+            TEST_AGENT,
+            recorder.clone(),
+        );
+        let binding = zeroclaw_api::conversation_binding::ConversationBinding {
+            surface: zeroclaw_api::conversation_binding::ConversationSurface::Channel,
+            route: "signal.test".to_string(),
+            key: "signal.test_group_user".to_string(),
+        };
+        let announce = DeliveryConfig {
+            mode: "announce".into(),
+            channel: Some("echo-test-delivery".into()),
+            to: Some("group".into()),
+            thread_id: None,
+            best_effort: true,
+        };
+
+        // A job created outside any chat has no binding: nothing is echoed.
+        let mut unbound = cron::add_job(&config, TEST_AGENT, "*/5 * * * *", "echo a").unwrap();
+        unbound.delivery = announce.clone();
+        deliver_and_classify_run_result(
+            &config,
+            &unbound,
+            true,
+            "posted".into(),
+            CronDeliveryContext::Scheduled,
+        )
+        .await;
+        assert!(recorder.0.lock().unwrap().is_empty());
+
+        // A bound job's delivered output lands in its conversation.
+        let mut bound = cron::add_job(&config, TEST_AGENT, "*/5 * * * *", "echo b").unwrap();
+        bound.delivery = announce.clone();
+        crate::cron::set_job_conversation_binding(&config, &bound.id, &binding).unwrap();
+        let outcome = deliver_and_classify_run_result(
+            &config,
+            &bound,
+            true,
+            "the task output".into(),
+            CronDeliveryContext::Scheduled,
+        )
+        .await;
+        assert!(outcome.success);
+        {
+            let appended = recorder.0.lock().unwrap();
+            assert_eq!(appended.len(), 1);
+            assert_eq!(appended[0].0, binding);
+            let messages = &appended[0].1;
+            assert_eq!(messages.len(), 2);
+            assert_eq!(messages[0].role, "user");
+            assert!(messages[0].content.contains(&format!("cron:{}", bound.id)), "{}", messages[0].content);
+            assert!(messages[0].content.contains("echo b"), "{}", messages[0].content);
+            assert_eq!(messages[1].role, "assistant");
+            assert_eq!(messages[1].content, "the task output");
+        }
+
+        // Nothing posted (NO_REPLY), nothing echoed.
+        deliver_and_classify_run_result(
+            &config,
+            &bound,
+            true,
+            "NO_REPLY".into(),
+            CronDeliveryContext::Scheduled,
+        )
+        .await;
+        assert_eq!(recorder.0.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

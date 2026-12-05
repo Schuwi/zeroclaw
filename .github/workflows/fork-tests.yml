@@ -1,0 +1,30 @@
+# Fork-only: runs the unit tests around the fork's patches. The image build
+# (fork-image.yml) compiles release code only, so test code is checked here.
+name: fork-tests
+on:
+  push:
+    branches: [pilot]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL || true
+      - name: Toolchain
+        run: rustup update stable --no-self-update && rustup default stable && rustc --version
+      - name: Responses-wire tool-call pairing (zeroclaw-providers)
+        run: cargo test -p zeroclaw-providers --lib -- openai_codex
+      - name: Signal channel (zeroclaw-channels)
+        run: cargo test -p zeroclaw-channels --features channel-signal --lib -- signal
+      - name: Scheduler, cron store and cron tools (zeroclaw-runtime)
+        run: cargo test -p zeroclaw-runtime --lib -- cron:: tools::cron_

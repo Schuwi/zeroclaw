@@ -26,6 +26,7 @@ pub use store::{
     sync_declarative_jobs, update_job, update_job_for_agent,
 };
 pub(crate) use store::{finish_agent_claim, update_job_authorized};
+pub(crate) use store::{job_conversation_binding, set_job_conversation_binding};
 #[cfg(test)]
 pub(crate) use store::{
     force_release_failure_for_tests, notify_patch_writer_wait_for_test,

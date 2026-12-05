@@ -554,11 +554,35 @@ impl Tool for CronAddTool {
         };
 
         match result {
-            Ok(job) => Ok(ToolResult {
-                success: true,
-                output: serde_json::to_string_pretty(&cron_add_output(&job))?.into(),
-                error: None,
-            }),
+            Ok(job) => {
+                // Fork: remember the chat this job was created from, so its
+                // delivered output is also recorded in that chat's history.
+                // The binding is the runtime's record of the current turn
+                // (for this agent only), never a tool argument.
+                if let Some(binding) =
+                    zeroclaw_api::conversation_binding::ConversationBinding::of_current_turn(
+                        &self.agent_alias,
+                    )
+                    && let Err(error) =
+                        cron::set_job_conversation_binding(&self.config, &job.id, &binding)
+                {
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                            .with_attrs(::serde_json::json!({
+                                "job_id": job.id,
+                                "error": error.to_string(),
+                            })),
+                        "cron job created, but its originating conversation was not recorded"
+                    );
+                }
+                Ok(ToolResult {
+                    success: true,
+                    output: serde_json::to_string_pretty(&cron_add_output(&job))?.into(),
+                    error: None,
+                })
+            }
             Err(e) => Ok(ToolResult {
                 success: false,
                 output: ToolOutput::default(),
