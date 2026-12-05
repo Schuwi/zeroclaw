@@ -80,6 +80,8 @@ pub mod qq;
 pub mod reddit;
 #[cfg(feature = "channel-signal")]
 pub mod signal;
+#[cfg(feature = "channel-signal")]
+mod signal_style;
 #[cfg(feature = "channel-slack")]
 pub mod slack;
 #[cfg(feature = "channel-telegram")]

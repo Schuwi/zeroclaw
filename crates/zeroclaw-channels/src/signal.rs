@@ -460,25 +460,70 @@ impl SignalChannel {
         Some(Some(format!("{token} {word}")))
     }
 
-    /// Fork: send the tap-to-answer poll that accompanies an approval prompt.
+    /// Fork: JSON-RPC params for a plain `send`.
+    fn build_send_params(
+        &self,
+        recipient: &str,
+        text: &str,
+        attachments: &[String],
+    ) -> serde_json::Value {
+        let mut params = match Self::parse_recipient_target(recipient) {
+            RecipientTarget::Direct(number) => serde_json::json!({
+                "recipient": [number],
+                "message": text,
+                "account": &self.account,
+            }),
+            RecipientTarget::Group(group_id) => serde_json::json!({
+                "groupId": group_id,
+                "message": text,
+                "account": &self.account,
+            }),
+        };
+        if !attachments.is_empty() {
+            params["attachments"] = serde_json::Value::from(attachments.to_vec());
+        }
+        params
+    }
+
+    /// Fork: send text exactly as given (no Markdown conversion), for
+    /// approval details where the arguments must stay verbatim.
+    async fn send_verbatim(&self, recipient: &str, text: &str) -> anyhow::Result<()> {
+        let params = self.build_send_params(recipient, text, &[]);
+        self.rpc_request("send", params).await?;
+        Ok(())
+    }
+
+    /// Fork: close an approval poll once it is decided or has expired, so the
+    /// client stops offering choices. Best-effort; a poll left open is cosmetic.
+    async fn terminate_poll(&self, recipient: &str, poll_ts: u64) {
+        let params = match Self::parse_recipient_target(recipient) {
+            RecipientTarget::Direct(number) => serde_json::json!({
+                "recipient": [number],
+                "account": &self.account,
+                "pollTimestamp": poll_ts,
+            }),
+            RecipientTarget::Group(group_id) => serde_json::json!({
+                "groupId": group_id,
+                "account": &self.account,
+                "pollTimestamp": poll_ts,
+            }),
+        };
+        let _ = self.rpc_request("sendPollTerminate", params).await;
+    }
+
+    /// Fork: send the tap-to-answer approval poll.
     /// Returns the poll's send timestamp, which votes refer back to.
     async fn send_approval_poll(
         &self,
         recipient: &str,
-        token: &str,
-        tool_name: &str,
+        question: &str,
     ) -> anyhow::Result<Option<u64>> {
-        // Signal limits a poll question to 100 characters.
-        let mut question = format!("Approve {tool_name}? [{token}]");
-        if question.chars().count() > 100 {
-            question = question.chars().take(99).collect::<String>() + "…";
-        }
         let options = vec![
             "Approve".to_string(),
             "Deny".to_string(),
             "Always approve".to_string(),
         ];
-        let params = self.build_poll_params(recipient, &question, &options, false);
+        let params = self.build_poll_params(recipient, question, &options, false);
         let result = self.rpc_request("sendPollCreate", params).await?;
         Ok(result
             .as_ref()
@@ -1248,22 +1293,17 @@ impl Channel for SignalChannel {
 
     async fn send(&self, message: &SendMessage) -> anyhow::Result<()> {
         let (text, attachments) = self.prepare_outbound(&message.content).await;
-        let mut params = match Self::parse_recipient_target(&message.recipient) {
-            RecipientTarget::Direct(number) => serde_json::json!({
-                "recipient": [number],
-                "message": text,
-                "account": &self.account,
-            }),
-            RecipientTarget::Group(group_id) => serde_json::json!({
-                "groupId": group_id,
-                "message": text,
-                "account": &self.account,
-            }),
-        };
-        if !attachments.is_empty() {
-            params["attachments"] = serde_json::Value::from(attachments);
+        // Fork: render the model's Markdown as Signal text styles. If
+        // signal-cli rejects the styled form, the original text goes out.
+        let (styled, styles) = crate::signal_style::markdown_to_signal(&text);
+        if !styles.is_empty() {
+            let mut params = self.build_send_params(&message.recipient, &styled, &attachments);
+            params["textStyle"] = serde_json::Value::from(styles);
+            if self.rpc_request("send", params).await.is_ok() {
+                return Ok(());
+            }
         }
-
+        let params = self.build_send_params(&message.recipient, &text, &attachments);
         self.rpc_request("send", params).await?;
         Ok(())
     }
@@ -1600,12 +1640,6 @@ impl Channel for SignalChannel {
         request: &ChannelApprovalRequest,
     ) -> anyhow::Result<Option<zeroclaw_api::channel::AttributedApprovalResponse>> {
         let token = crate::util::new_approval_token();
-        let text = crate::util::build_yesno_approval_prompt(
-            &token,
-            &request.tool_name,
-            &request.arguments_summary,
-            request.position_counter(),
-        );
 
         let (tx, rx) = oneshot::channel();
         self.pending_approvals.lock().await.insert(
@@ -1621,22 +1655,50 @@ impl Channel for SignalChannel {
             token.clone(),
         );
 
-        if let Err(err) = self.send(&SendMessage::new(text, recipient)).await {
-            guard.remove().await;
-            return Err(err);
+        // Fork: the prompt is a single poll whose question carries the call
+        // (`shell: ls -la`). Signal caps a poll question at 100 characters, so
+        // a longer call is sent in full as a plain message first. The typed
+        // `<token> yes` prompt is only the fallback when no poll can be sent.
+        let summary = format!("{}: {}", request.tool_name, request.arguments_summary)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let fits = summary.chars().count() <= 100;
+        let question = if fits {
+            summary
+        } else {
+            summary.chars().take(99).collect::<String>() + "…"
+        };
+        if !fits {
+            let detail = format!(
+                "Approval needed: {}\n{}",
+                request.tool_name, request.arguments_summary
+            );
+            // Best-effort: the poll below still names the tool.
+            let _ = self.send_verbatim(recipient, &detail).await;
         }
 
-        // Fork: add a poll so the operator can answer with one tap. The text
-        // prompt above stays authoritative; a failed poll only costs the tap.
-        if let Ok(Some(poll_ts)) = self
-            .send_approval_poll(recipient, &token, &request.tool_name)
-            .await
-        {
+        let poll_ts = match self.send_approval_poll(recipient, &question).await {
+            Ok(Some(ts)) => Some(ts),
+            _ => None,
+        };
+        if let Some(ts) = poll_ts {
             let mut polls = self.approval_polls.lock();
             if polls.len() >= 256 {
                 polls.clear();
             }
-            polls.insert(poll_ts, token.clone());
+            polls.insert(ts, token.clone());
+        } else {
+            let text = crate::util::build_yesno_approval_prompt(
+                &token,
+                &request.tool_name,
+                &request.arguments_summary,
+                request.position_counter(),
+            );
+            if let Err(err) = self.send_verbatim(recipient, &text).await {
+                guard.remove().await;
+                return Err(err);
+            }
         }
 
         // Only a real token-echo reply is an operator decision; the
@@ -1662,6 +1724,12 @@ impl Channel for SignalChannel {
                     )
                 }
             };
+
+        // Fork: decided or expired either way, so retire the poll.
+        if let Some(ts) = poll_ts {
+            self.approval_polls.lock().remove(&ts);
+            self.terminate_poll(recipient, ts).await;
+        }
         Ok(Some(attributed))
     }
 }
