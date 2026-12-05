@@ -27,4 +27,4 @@ jobs:
       - name: Signal channel (zeroclaw-channels)
         run: cargo test -p zeroclaw-channels --features channel-signal --lib -- signal
       - name: Scheduler, cron store and cron tools (zeroclaw-runtime)
-        run: cargo test -p zeroclaw-runtime --lib -- cron:: tools::cron_
+        run: 'cargo test -p zeroclaw-runtime --lib -- "cron::" "tools::cron_"'
